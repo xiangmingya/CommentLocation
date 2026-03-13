@@ -110,24 +110,17 @@ class CommentLocation_Plugin implements Typecho_Plugin_Interface
                 return;
             }
             try {
-                $client = Typecho_Http_Client::get();
-                $client->setMethod(Typecho_Http_Client::METHOD_GET);
-                $client->setHeader('User-Agent', 'Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 5.1; .NET CLR 2.0.50727; .NET CLR 3.0.04506.30; GreenBrowser)');
-                $client->setTimeout(60);
-                $responseBody = $client->send("https://whois.pconline.com.cn/ipJson.jsp?ip=" . $archive->ip);
-                if (class_exists('\Typecho\Http\Client')) $responseBody = $client->getResponseBody();
-                if ($responseBody) {
-                    $encode = mb_detect_encoding($responseBody, array("ASCII", 'UTF-8', "GB2312", "GBK", 'BIG5'));
-                    $responseBody =  mb_convert_encoding($responseBody, 'UTF-8', $encode);
-                    $responseBody = str_replace("if(window.IPCallBack) {IPCallBack(", "", $responseBody);
-                    $responseBody = str_replace(");}", "", $responseBody);
-                    $location = json_decode($responseBody, true);
-                    if (is_array($location)) {
-                        self::updateLocation($archive->coid, $location);
-                    }
+                $location = self::getLocationFromAPI($archive->ip);
+                if ($location) {
+                    self::updateLocation($archive->coid, $location);
+                } else {
+                    $location = ['addr' => '未知'];
+                    self::updateLocation($archive->coid, $location);
                 }
             } catch (Exception $e) {
-                self::log($e->getMessage(), 'error');
+                self::log("IP: {$archive->ip} - " . $e->getMessage(), 'error');
+                $location = ['addr' => '未知'];
+                self::updateLocation($archive->coid, $location);
             }
         }
         if (!is_array($location)) {
@@ -143,6 +136,76 @@ class CommentLocation_Plugin implements Typecho_Plugin_Interface
         }
 
         echo _t($template, $locationText);
+    }
+
+    /**
+     * 从API获取位置信息
+     */
+    private static function getLocationFromAPI($ip)
+    {
+        $apis = [
+            "https://api.songzixian.com/api/ip?dataSource=generic_ip&ip=" . urlencode($ip),
+            "https://apimobile.meituan.com/locate/v2/ip/loc?rgeo=true&ip=" . urlencode($ip)
+        ];
+
+        $mh = curl_multi_init();
+        $handles = [];
+
+        foreach ($apis as $url) {
+            $ch = curl_init();
+            curl_setopt($ch, CURLOPT_URL, $url);
+            curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+            curl_setopt($ch, CURLOPT_TIMEOUT, 3);
+            curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, false);
+            curl_multi_add_handle($mh, $ch);
+            $handles[] = $ch;
+        }
+
+        $running = null;
+        do {
+            curl_multi_exec($mh, $running);
+            curl_multi_select($mh);
+        } while ($running > 0);
+
+        foreach ($handles as $i => $ch) {
+            $response = curl_multi_getcontent($ch);
+            if ($response) {
+                $result = $i == 0 ? self::parseSongzixian($response) : self::parseMeituan($response);
+                if ($result) {
+                    curl_multi_remove_handle($mh, $ch);
+                    curl_close($ch);
+                    curl_multi_close($mh);
+                    return $result;
+                }
+            }
+            curl_multi_remove_handle($mh, $ch);
+            curl_close($ch);
+        }
+
+        curl_multi_close($mh);
+        return null;
+    }
+
+    private static function parseSongzixian($response)
+    {
+        $data = json_decode($response, true);
+        if ($data && $data['code'] == 200 && isset($data['data'])) {
+            $d = $data['data'];
+            $addr = trim(($d['province'] ?? '') . ($d['city'] ?? '') . ($d['district'] ?? ''));
+            return $addr ? ['addr' => $addr] : null;
+        }
+        return null;
+    }
+
+    private static function parseMeituan($response)
+    {
+        $data = json_decode($response, true);
+        if ($data && isset($data['data'])) {
+            $d = $data['data'];
+            $addr = trim(($d['province'] ?? '') . ($d['city'] ?? '') . ($d['district'] ?? ''));
+            return $addr ? ['addr' => $addr] : null;
+        }
+        return null;
     }
 
     /**
